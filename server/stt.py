@@ -89,10 +89,13 @@ class StreamingTranscriber:
                 raise RuntimeError("NumPy is required to decode PCM16 audio.") from exc
             if self._native is None:
                 self._load()
-            samples = np.frombuffer(pcm16_bytes, dtype="<i2").astype(np.float32)
-            samples /= 32768.0
             try:
-                self._native.add_audio(samples.tolist(), sample_rate=self.settings.audio_sample_rate)
+                # Bound conversion/native batches even when a client sends a large
+                # WebSocket message. Process sequentially to preserve sample order.
+                for offset in range(0, len(pcm16_bytes), 32000):
+                    samples = np.frombuffer(pcm16_bytes[offset:offset + 32000], dtype="<i2").astype(np.float32)
+                    samples /= 32768.0
+                    self._native.add_audio(samples.tolist(), sample_rate=self.settings.audio_sample_rate)
             except Exception as exc:
                 raise RuntimeError("Moonshine could not transcribe the audio stream.") from exc
             return self._drain()
