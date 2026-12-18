@@ -40,7 +40,19 @@ class PrivateAccess:
         same_origin = not origin or urlsplit(origin).netloc == host
         hostname = urlsplit('//' + host).hostname
         local_host = hostname in ('localhost', '127.0.0.1', '::1')
-        allowed = same_origin and (
+        # Tailscale Serve proxies from loopback and sets a non-forgeable login
+        # header for tailnet users; accept only allow-listed identities.
+        ts_users = {u.strip().lower() for u in
+                    os.getenv('CUEPILOT_TAILSCALE_USERS', '').split(',') if u.strip()}
+        ts_login = headers.get(b'tailscale-user-login', b'').decode('latin1').lower()
+        try:
+            ip = ipaddress.ip_address(peer)
+            tailnet = ip in ipaddress.ip_network('100.64.0.0/10') or ip in ipaddress.ip_network('fd7a:115c:a1e0::/48')
+        except ValueError:
+            tailnet = False
+        serve_peer = local or tailnet
+        ts_ok = bool(ts_users) and serve_peer and same_origin and ts_login in ts_users
+        allowed = ts_ok or same_origin and (
             secrets.compare_digest(headers.get(b'authorization', b''),
                                    ('Bearer ' + token).encode())
             if token else local and local_host and same_origin
