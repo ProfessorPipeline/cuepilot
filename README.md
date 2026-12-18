@@ -72,6 +72,26 @@ Open `http://<pi-ip>:8000` from a browser on the same LAN. You can type a questi
 and click **Send**, or click **Answer Now** to request an answer based on the
 recent transcript.
 
+## Service (`cuepilot.service`)
+
+Manage the user-level systemd service with:
+
+```bash
+systemctl --user status cuepilot.service
+systemctl --user start cuepilot.service
+systemctl --user stop cuepilot.service
+systemctl --user restart cuepilot.service
+journalctl --user -u cuepilot.service -f
+```
+
+## Tests
+
+Run the test suite from the repository root:
+
+```bash
+.venv/bin/python -m pytest tests
+```
+
 ## Endpoints
 
 | Endpoint | Purpose |

@@ -69,7 +69,7 @@
     const transcript = get('transcript'), lines = get('final-lines'), partial = get('partial');
     const answer = get('answer'), notice = get('notice'), question = get('question');
     const controls = document.querySelectorAll('[data-needs-connection]');
-    let prompter, answerText = '', answerItems = [];
+    let prompter, answerText = '', answerItems = [], answering = false;
 
     function reconnect(path, connection, receive, active = () => true) {
       let socket, timer, stopped = false, delay = 500;
@@ -104,6 +104,7 @@
     }
 
     function resetAnswer() {
+      answering = false;
       answerText = '';
       answerItems = [];
       answer.replaceChildren();
@@ -144,6 +145,7 @@
           break;
         case 'answer_start':
           resetAnswer();
+          answering = true;
           notice.textContent = 'Answer streaming…';
           break;
         case 'answer_delta':
@@ -151,6 +153,7 @@
           renderAnswer();
           break;
         case 'answer_end':
+          answering = false;
           notice.textContent = 'Answer ready.';
           break;
         case 'notes_reloaded':
@@ -173,7 +176,13 @@
       get('dot').classList.toggle('connected', ready);
       get('connection').textContent = ready ? 'Connected' : state === 'retry' ? 'Disconnected · retrying' : 'Connecting…';
       controls.forEach(button => { button.disabled = !ready; });
-      if (!ready) partial.textContent = '';
+      if (!ready) {
+        partial.textContent = '';
+        if (answering) {
+          answering = false;
+          notice.textContent = 'Answer interrupted. Try again after reconnecting.';
+        }
+      }
     }, receive);
 
     function send(type, extras = {}) {
@@ -294,7 +303,13 @@
         session.audio = reconnect('/ws/audio', state => {
           micStatus.textContent = state === 'open' ? 'Microphone live.' :
             state === 'retry' ? 'Audio connection lost · retrying.' : 'Connecting microphone…';
-        }, null, () => micSession === session);
+        }, data => {
+          let message;
+          try { message = JSON.parse(data); } catch { return; }
+          if (message?.type === 'error' && typeof message.message === 'string') {
+            stopMic(message.message);
+          }
+        }, () => micSession === session);
         micButton.textContent = 'Stop Mic';
         micButton.disabled = false;
       } catch (error) {

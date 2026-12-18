@@ -22,11 +22,12 @@ from contextlib import aclosing, asynccontextmanager
 from json import JSONDecodeError
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from .config import REPO_ROOT, get_settings, load_notes_snapshot
 from .llm import stream_cues
 from .stt import StreamingTranscriber, TranscriptEvent
+from .security import PrivateAccess
 
 
 class ConnectionManager:
@@ -73,6 +74,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(PrivateAccess)
 
 
 @app.get("/health")
@@ -84,6 +86,11 @@ async def health():
         "notes_loaded": app.state.notes[1],
         "llm_model": settings.llm_model,
     }
+
+
+@app.get("/favicon.ico", status_code=204, include_in_schema=False)
+async def favicon():
+    return Response(status_code=204)
 
 
 @app.get("/")
@@ -109,7 +116,10 @@ async def publish_transcript(events: list[TranscriptEvent]) -> None:
 
 @app.websocket("/ws/audio")
 async def audio(socket: WebSocket):
-    await socket.accept()
+    try:
+        await socket.accept()
+    except (WebSocketDisconnect, OSError):
+        return
     state = app.state
     transcriber = StreamingTranscriber(state.settings)
     try:
@@ -124,7 +134,7 @@ async def audio(socket: WebSocket):
             try:
                 events = await asyncio.to_thread(transcriber.feed, pcm)
             except RuntimeError as exc:
-                await socket.send_json({"type": "error", "message": str(exc)})
+                await socket.send_json({"type": "error", "message": "Speech recognition failed. Check the local STT configuration."})
                 await socket.close(code=1011)
                 return
             await publish_transcript(events)
@@ -152,8 +162,8 @@ async def send_answer(socket: WebSocket, question: str | None) -> None:
 async def prompter(socket: WebSocket):
     state = app.state
     manager = state.prompters
-    await manager.connect(socket)
     try:
+        await manager.connect(socket)
         while socket in manager.clients:
             try:
                 command = await socket.receive_json()
@@ -179,7 +189,7 @@ async def prompter(socket: WebSocket):
                 await manager.send(socket, {"type": "cleared"})
             else:
                 await manager.send(socket, {"type": "error", "message": "Invalid prompter command."})
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, OSError):
         pass
     finally:
         manager.disconnect(socket)

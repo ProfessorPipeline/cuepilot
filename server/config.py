@@ -36,7 +36,7 @@ def get_settings() -> Settings:
 
 
 def load_notes_snapshot(settings: Settings) -> tuple[str, int]:
-    files = sorted(path for path in settings.notes_dir.glob("*.md") if path.is_file())
+    files = sorted(path for path in settings.notes_dir.glob("*.md") if path.is_file() and not path.is_symlink())
     return "\n\n".join(
         f"## {path.name}\n{path.read_text(encoding='utf-8')}" for path in files
     ), len(files)
