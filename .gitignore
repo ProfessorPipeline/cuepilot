@@ -1,0 +1,8 @@
+.env
+.env.local
+notes/*.md
+!notes/example_presentation.md
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
