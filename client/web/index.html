@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>CuePilot Prompter</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #101318; color: #f3f5fa; font: 1.1rem/1.5 system-ui, sans-serif; }
+    header, main { width: min(100% - 2rem, 74rem); margin-inline: auto; }
+    header, .actions, form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+    header { justify-content: space-between; padding-block: 1rem; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 1.6rem; }
+    h2 { font-size: 1rem; color: #c4cfde; margin-bottom: .6rem; }
+    section { border: 1px solid #485263; border-radius: .65rem; background: #181e28; padding: 1rem; margin-bottom: .85rem; }
+    #dot { display: inline-block; width: .7rem; height: .7rem; border-radius: 50%; background: #f4ba65; }
+    #dot.connected { background: #65e4a6; }
+    #transcript { height: clamp(6rem, 22vh, 15rem); overflow: auto; font-size: clamp(1.05rem, 2.4vw, 1.5rem); }
+    #transcript p, #answer { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #partial { color: #a5b0c1; }
+    #answer { min-height: 7rem; max-height: 50vh; overflow: auto; padding-left: 1.1em; margin: 0; font-size: clamp(1.5rem, 4vw, 3rem); line-height: 1.27; }
+    #answer li + li { margin-top: .23em; }
+    button, input { font: inherit; color: inherit; border: 1px solid #76859b; border-radius: .4rem; padding: .5rem .75rem; background: #232d3c; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    :focus-visible { outline: 3px solid #90c7ff; outline-offset: 3px; }
+    form { margin-bottom: .8rem; }
+    input { flex: 1 1 12rem; min-width: 0; }
+    .hint { margin-top: .6rem; color: #c4cfde; }
+    label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CuePilot</h1>
+    <div role="status"><span id="dot" aria-hidden="true"></span> <span id="connection">Connecting…</span></div>
+  </header>
+  <main>
+    <section aria-labelledby="transcript-title">
+      <h2 id="transcript-title">Live transcript</h2>
+      <div id="transcript" tabindex="0" aria-label="Live transcript"><div id="final-lines"></div><p id="partial"></p></div>
+    </section>
+    <section aria-labelledby="answer-title">
+      <h2 id="answer-title">Answer</h2>
+      <ul id="answer" tabindex="0" aria-label="Answer bullets"></ul>
+    </section>
+    <section aria-label="Prompter controls">
+      <form id="question-form">
+        <label for="question">Manual question</label>
+        <input id="question" type="text" placeholder="Type a question…" required autocomplete="off">
+        <button type="submit" data-needs-connection disabled>Send</button>
+      </form>
+      <div class="actions">
+        <button id="answer-now" type="button" data-needs-connection disabled>Answer Now</button>
+        <button id="reload" type="button" data-needs-connection disabled>Reload Notes</button>
+        <button id="clear" type="button" data-needs-connection disabled>Clear</button>
+        <button id="mic" type="button">Start Mic</button>
+      </div>
+      <p class="hint" id="mic-status" role="status"></p>
+      <p class="hint" id="notice" role="status"></p>
+    </section>
+  </main>
+  <script>
+    'use strict';
+    const get = id => document.getElementById(id);
+    const wsURL = path => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
+    const transcript = get('transcript'), lines = get('final-lines'), partial = get('partial');
+    const answer = get('answer'), notice = get('notice'), question = get('question');
+    const controls = document.querySelectorAll('[data-needs-connection]');
+    let prompter, answerText = '', answerItems = [];
+
+    function reconnect(path, connection, receive, active = () => true) {
+      let socket, timer, stopped = false, delay = 500;
+      function open() {
+        if (stopped || !active()) return;
+        connection('connecting');
+        const current = new WebSocket(wsURL(path));
+        socket = current;
+        current.onopen = () => {
+          if (stopped || !active()) { current.close(); return; }
+          delay = 500;
+          connection('open');
+        };
+        current.onmessage = event => { if (!stopped && active() && receive) receive(event.data); };
+        current.onerror = () => current.close();
+        current.onclose = () => {
+          if (stopped || !active()) return;
+          connection('retry');
+          timer = setTimeout(open, delay);
+          delay = Math.min(delay * 2, 10000);
+        };
+      }
+      open();
+      return {
+        send(data, limit = Infinity) {
+          if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount >= limit) return false;
+          socket.send(data);
+          return true;
+        },
+        close() { stopped = true; clearTimeout(timer); socket?.close(); }
+      };
+    }
+
+    function resetAnswer() {
+      answerText = '';
+      answerItems = [];
+      answer.replaceChildren();
+      answer.scrollTop = 0;
+    }
+    function renderAnswer() {
+      const bullets = answerText.split(/\r?\n/).map(line =>
+        line.replace(/^\s*(?:[-*+•]|\d+[.)])\s+/, '').trim()).filter(Boolean);
+      bullets.forEach((text, index) => {
+        if (!answerItems[index]) {
+          answerItems[index] = document.createElement('li');
+          answer.append(answerItems[index]);
+        }
+        if (answerItems[index].textContent !== text) answerItems[index].textContent = text;
+      });
+      while (answerItems.length > bullets.length) answerItems.pop().remove();
+    }
+
+    function receive(data) {
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      const text = typeof msg.text === 'string' ? msg.text : '';
+      switch (msg.type) {
+        case 'transcript':
+          if (msg.final === true) {
+            partial.textContent = '';
+            if (text) {
+              const line = document.createElement('p');
+              line.textContent = text;
+              lines.append(line);
+              while (lines.childElementCount > 250) lines.firstElementChild.remove();
+            }
+          } else {
+            partial.textContent = text;
+          }
+          transcript.scrollTop = transcript.scrollHeight;
+          break;
+        case 'answer_start':
+          resetAnswer();
+          notice.textContent = 'Answer streaming…';
+          break;
+        case 'answer_delta':
+          answerText += text;
+          renderAnswer();
+          break;
+        case 'answer_end':
+          notice.textContent = 'Answer ready.';
+          break;
+        case 'notes_reloaded':
+          notice.textContent = 'Notes reloaded' + (Number.isFinite(msg.count) ? ' (' + msg.count + ')' : '') + '.';
+          break;
+        case 'cleared':
+          lines.replaceChildren();
+          partial.textContent = '';
+          resetAnswer();
+          notice.textContent = 'Cleared.';
+          break;
+        case 'error':
+          notice.textContent = typeof msg.message === 'string' ? msg.message : 'Server error.';
+          break;
+      }
+    }
+
+    prompter = reconnect('/ws/prompter', state => {
+      const ready = state === 'open';
+      get('dot').classList.toggle('connected', ready);
+      get('connection').textContent = ready ? 'Connected' : state === 'retry' ? 'Disconnected · retrying' : 'Connecting…';
+      controls.forEach(button => { button.disabled = !ready; });
+      if (!ready) partial.textContent = '';
+    }, receive);
+
+    function send(type, extras = {}) {
+      const sent = prompter.send(JSON.stringify({ type, ...extras }));
+      if (!sent) notice.textContent = 'Not connected. Try again after reconnecting.';
+      return sent;
+    }
+
+    get('question-form').addEventListener('submit', event => {
+      event.preventDefault();
+      const text = question.value.trim();
+      if (text && send('question', { text })) question.value = '';
+    });
+    get('answer-now').onclick = () => send('answer_now');
+    get('reload').onclick = () => send('reload_notes');
+    get('clear').onclick = () => send('clear');
+
+    const micButton = get('mic'), micStatus = get('mic-status');
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    let micSession;
+    function frameEncoder(inputRate, sendFrame) {
+      const outputRate = 16000, interval = inputRate / outputRate;
+      let frame = new DataView(new ArrayBuffer(640)), index = 0, filled = 0, sum = 0;
+      return samples => {
+        for (const sample of samples) {
+          let remaining = 1;
+          while (remaining > 1e-8) {
+            const portion = Math.min(remaining, interval - filled);
+            sum += sample * portion;
+            filled += portion;
+            remaining -= portion;
+            if (filled >= interval - 1e-8) {
+              const value = Math.max(-1, Math.min(1, sum / interval));
+              frame.setInt16(index * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
+              sum = filled = 0;
+              if (++index === 320) {
+                sendFrame(frame.buffer);
+                frame = new DataView(new ArrayBuffer(640));
+                index = 0;
+              }
+            }
+          }
+        }
+      };
+    }
+
+    async function processor(context, encode) {
+      if (context.audioWorklet && window.AudioWorkletNode) {
+        const source = `
+          class CuePilotCapture extends AudioWorkletProcessor {
+            process(inputs) {
+              const mono = inputs[0] && inputs[0][0];
+              if (mono) this.port.postMessage(mono);
+              return true;
+            }
+          }
+          registerProcessor('cuepilot-capture', CuePilotCapture);
+        `;
+        const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        try {
+          await context.audioWorklet.addModule(url);
+          const node = new AudioWorkletNode(context, 'cuepilot-capture', {
+            channelCount: 1, channelCountMode: 'explicit', numberOfInputs: 1,
+            numberOfOutputs: 1, outputChannelCount: [1]
+          });
+          node.port.onmessage = event => encode(event.data);
+          return node;
+        } catch (error) {
+          if (!context.createScriptProcessor) throw error;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      }
+      const node = context.createScriptProcessor(1024, 1, 1);
+      node.onaudioprocess = event => encode(event.inputBuffer.getChannelData(0));
+      return node;
+    }
+
+    function stopMic(message = 'Microphone off.') {
+      const session = micSession;
+      micSession = null;
+      session?.audio?.close();
+      session?.stream?.getTracks().forEach(track => track.stop());
+      session?.node?.disconnect();
+      if (session?.node?.port) session.node.port.close();
+      if (session?.context && session.context.state !== 'closed') session.context.close().catch(() => {});
+      micButton.textContent = 'Start Mic';
+      micButton.disabled = false;
+      micStatus.textContent = message;
+    }
+
+    async function startMic() {
+      const session = {};
+      micSession = session;
+      micButton.disabled = true;
+      micStatus.textContent = 'Waiting for microphone permission…';
+      try {
+        session.context = new AudioContextClass();
+        const running = session.context.resume();
+        running.catch(() => {});
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
+        if (micSession !== session) { stream.getTracks().forEach(track => track.stop()); return; }
+        session.stream = stream;
+        stream.getAudioTracks().forEach(track => track.addEventListener('ended', () => {
+          if (micSession === session) stopMic('Microphone access ended.');
+        }));
+        await running;
+        if (micSession !== session) return;
+        const encode = frameEncoder(session.context.sampleRate, frame => {
+          if (micSession === session) session.audio?.send(frame, 32000);
+        });
+        session.node = await processor(session.context, encode);
+        if (micSession !== session) { session.node.port?.close(); return; }
+        const input = session.context.createMediaStreamSource(stream);
+        const mute = session.context.createGain();
+        mute.gain.value = 0;
+        input.connect(session.node).connect(mute).connect(session.context.destination);
+        session.audio = reconnect('/ws/audio', state => {
+          micStatus.textContent = state === 'open' ? 'Microphone live.' :
+            state === 'retry' ? 'Audio connection lost · retrying.' : 'Connecting microphone…';
+        }, null, () => micSession === session);
+        micButton.textContent = 'Stop Mic';
+        micButton.disabled = false;
+      } catch (error) {
+        if (micSession === session) stopMic('Could not start microphone: ' + error.message);
+      }
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || !AudioContextClass) {
+      micButton.disabled = true;
+      micStatus.textContent = !window.isSecureContext
+        ? 'Browser microphone access requires trusted HTTPS or localhost. You can still type a question.'
+        : 'Microphone capture is unavailable in this browser. You can still type a question.';
+    } else {
+      micButton.onclick = () => micSession ? stopMic() : startMic();
+    }
+  </script>
+</body>
+</html>
